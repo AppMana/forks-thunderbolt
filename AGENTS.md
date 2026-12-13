@@ -58,8 +58,7 @@ Enable local git hooks once per clone/worktree so commits verify lockstep versio
      `playbook_worker.yaml` (`Stream 5` + `Stream 7`) queries `apt-cache madison` dynamically (no hardcoded version pins in Ansible) and stages the newest published `thunderbolt-tbfix-dkms` and `thunderbolt-frame-dkms` into DKMS + initramfs:
      ```bash
      cd ~/Documents/appmana/appmana-management/src/appmana_management
-     KUBECONFIG=~/.config/appmana/bootstrap/cluster03-kubeconfig.yaml \
-       ansible-playbook -i inventory.yaml playbook_worker.yaml --tags tbfix,thunderbolt_frame
+     ansible-playbook -i inventory.yaml playbook_worker.yaml --tags tbfix,thunderbolt_frame
      ```
 
 ## Inspecting Pipeline Progress
