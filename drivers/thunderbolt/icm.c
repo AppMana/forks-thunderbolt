@@ -27,6 +27,7 @@
 #include "dma_port.h"
 #include "nhi_regs.h"
 #include "tb.h"
+#include "pcie_rebalance.h"
 #include "tunnel.h"
 
 #define PCIE2CIO_WRDATA			0x34
@@ -1515,12 +1516,13 @@ static struct pci_dev *icm_find_empty_pcie_bridge(struct tb *tb)
 	return match.candidate;
 }
 
-static void icm_release_empty_sibling_bridge_resources(struct pci_dev *bridge)
+static bool icm_release_empty_sibling_bridge_resources(struct pci_dev *bridge)
 {
+	bool any_released = false;
 	struct pci_dev *pdev;
 
 	if (!bridge || !bridge->bus)
-		return;
+		return false;
 
 	for_each_pci_bridge(pdev, bridge->bus) {
 		bool released = false;
@@ -1556,7 +1558,11 @@ static void icm_release_empty_sibling_bridge_resources(struct pci_dev *bridge)
 				 "tbfix: releasing empty non-present sibling bridge window %pR for Thunderbolt PCIe rescan\n",
 				 res);
 			pci_release_resource(pdev, i);
+			if (i == PCI_BRIDGE_MEM_WINDOW)
+				pci_write_config_dword(pdev, PCI_MEMORY_BASE,
+						       tb_icm_encode_bridge_mmio_window(0, 0, false));
 			released = true;
+			any_released = true;
 		}
 
 		if (!released)
@@ -1564,19 +1570,160 @@ static void icm_release_empty_sibling_bridge_resources(struct pci_dev *bridge)
 
 		/*
 		 * pci_release_resource() updates the kernel resource tree but
-		 * does not rewrite bridge window registers. Disable decoding on
-		 * this empty inactive sibling so the reclaimed range cannot
-		 * overlap the active storage bridge until pciehp configures it.
+		 * does not rewrite all bridge window registers. Disable decoding
+		 * on this empty inactive sibling until its remaining share is
+		 * reassigned below.
 		 */
 		if (!pci_read_config_word(pdev, PCI_COMMAND, &cmd))
 			pci_write_config_word(pdev, PCI_COMMAND,
 					      cmd & ~(PCI_COMMAND_IO |
 						      PCI_COMMAND_MEMORY));
 	}
+
+	return any_released;
+}
+
+struct icm_mmio_usage_scan {
+	resource_size_t win_start;
+	resource_size_t win_end;
+	resource_size_t max_used_end;
+	bool have_used;
+};
+
+static int icm_scan_endpoint_mmio_usage(struct pci_dev *pdev, void *data)
+{
+	struct icm_mmio_usage_scan *scan = data;
+	int i;
+
+	for (i = 0; i < PCI_BRIDGE_RESOURCES; i++) {
+		const struct resource *r = &pdev->resource[i];
+
+		if (!r->parent || !(r->flags & IORESOURCE_MEM))
+			continue;
+		if (r->start < scan->win_start || r->end > scan->win_end)
+			continue;
+		if (!scan->have_used || r->end > scan->max_used_end) {
+			scan->max_used_end = r->end;
+			scan->have_used = true;
+		}
+	}
+
+	return 0;
+}
+
+static int icm_trim_pci_bridge_mmio_tail(struct pci_dev *pdev,
+					 resource_size_t target_end)
+{
+	struct pci_bus_region region;
+	struct pci_dev *child_br;
+	struct resource *res;
+	int err;
+	u16 cmd;
+
+	if (pdev->subordinate) {
+		for_each_pci_bridge(child_br, pdev->subordinate) {
+			err = icm_trim_pci_bridge_mmio_tail(child_br, target_end);
+			if (err)
+				return err;
+		}
+	}
+
+	res = &pdev->resource[PCI_BRIDGE_MEM_WINDOW];
+	if (!res->parent || !(res->flags & IORESOURCE_MEM) ||
+	    res->end <= target_end)
+		return 0;
+
+	if (res->start > target_end) {
+		if (res->child)
+			return -EBUSY;
+		pci_release_resource(pdev, PCI_BRIDGE_MEM_WINDOW);
+		pci_write_config_dword(pdev, PCI_MEMORY_BASE,
+				       tb_icm_encode_bridge_mmio_window(0, 0, false));
+		if (!pdev->resource[PCI_BRIDGE_IO_WINDOW].parent &&
+		    !pdev->resource[PCI_BRIDGE_PREF_MEM_WINDOW].parent &&
+		    !pci_read_config_word(pdev, PCI_COMMAND, &cmd))
+			pci_write_config_word(pdev, PCI_COMMAND,
+					      cmd & ~PCI_COMMAND_MEMORY);
+		return 0;
+	}
+
+	err = adjust_resource(res, res->start, target_end - res->start + 1);
+	if (err)
+		return err;
+
+	pcibios_resource_to_bus(pdev->bus, &region, res);
+	pci_write_config_dword(pdev, PCI_MEMORY_BASE,
+			       tb_icm_encode_bridge_mmio_window(region.start,
+								region.end,
+								true));
+	return 0;
+}
+
+static bool icm_reclaim_occupied_sibling_mmio_slack(struct pci_dev *bridge)
+{
+	static const resource_size_t candidates[] = { 4 * SZ_1M, 2 * SZ_1M };
+	struct pci_dev *pdev;
+
+	if (!bridge || !bridge->bus)
+		return false;
+
+	for_each_pci_bridge(pdev, bridge->bus) {
+		struct resource *win = &pdev->resource[PCI_BRIDGE_MEM_WINDOW];
+		struct icm_mmio_usage_scan scan;
+		resource_size_t target_end;
+		int c;
+
+		if (pdev == bridge || !pdev->subordinate)
+			continue;
+		if (!pci_is_pcie(pdev) ||
+		    pci_pcie_type(pdev) != PCI_EXP_TYPE_DOWNSTREAM)
+			continue;
+		if (!win->parent || !(win->flags & IORESOURCE_MEM))
+			continue;
+
+		scan.win_start = win->start;
+		scan.win_end = win->end;
+		scan.max_used_end = 0;
+		scan.have_used = false;
+		pci_walk_bus(pdev->subordinate, icm_scan_endpoint_mmio_usage,
+			     &scan);
+
+		for (c = 0; c < ARRAY_SIZE(candidates); c++) {
+			if (!tb_icm_plan_mmio_tail_trim(win->start, win->end,
+							scan.max_used_end,
+							scan.have_used,
+							candidates[c],
+							&target_end))
+				continue;
+
+			dev_info(&pdev->dev,
+				 "tbfix: trimming occupied sibling bridge window %pR -> end %pa to free MMIO for %s\n",
+				 win, &target_end, pci_name(bridge));
+			if (!icm_trim_pci_bridge_mmio_tail(pdev, target_end))
+				return true;
+		}
+	}
+
+	return false;
+}
+
+static struct pci_dev *icm_enclosing_hotplug_bridge(struct pci_dev *bridge)
+{
+	struct pci_dev *parent = pci_upstream_bridge(bridge);
+
+	while (parent) {
+		if (parent->is_hotplug_bridge && parent->subordinate)
+			return parent;
+		parent = pci_upstream_bridge(parent);
+	}
+
+	return NULL;
 }
 
 static bool icm_rescan_pcie_bridge(struct pci_dev *bridge, bool reclaim_empty)
 {
+	bool released_empty = false;
+	struct pci_dev *hp_parent;
 	unsigned int max;
 	bool found;
 
@@ -1589,12 +1736,26 @@ static bool icm_rescan_pcie_bridge(struct pci_dev *bridge, bool reclaim_empty)
 
 	pci_lock_rescan_remove();
 	if (reclaim_empty)
-		icm_release_empty_sibling_bridge_resources(bridge);
+		released_empty = icm_release_empty_sibling_bridge_resources(bridge);
 
 	max = pci_scan_child_bus(bridge->subordinate);
 	pci_assign_unassigned_bridge_resources(bridge);
+	if (reclaim_empty &&
+	    !list_empty(&bridge->subordinate->devices) &&
+	    !bridge->resource[PCI_BRIDGE_MEM_WINDOW].parent &&
+	    icm_reclaim_occupied_sibling_mmio_slack(bridge))
+		pci_assign_unassigned_bridge_resources(bridge);
+
 	pcie_bus_configure_settings(bridge->subordinate);
 	pci_bus_add_devices(bridge->subordinate);
+
+	if (released_empty) {
+		hp_parent = icm_enclosing_hotplug_bridge(bridge);
+		if (hp_parent) {
+			pci_assign_unassigned_bridge_resources(hp_parent);
+			pcie_bus_configure_settings(hp_parent->subordinate);
+		}
+	}
 
 	found = icm_pcie_bridge_has_devices_locked(bridge);
 	pci_unlock_rescan_remove();

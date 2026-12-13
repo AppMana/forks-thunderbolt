@@ -12,6 +12,7 @@
 #include <linux/kthread.h>
 
 #include "tb.h"
+#include "pcie_rebalance.h"
 #include "tunnel.h"
 #include "dma_port.h"
 #include "nhi.h"
@@ -8381,6 +8382,103 @@ static void tb_test_icm_phy_reset_covers_single_lane_links(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, tb_icm_phy_port_needs_reset(true, true));
 }
 
+static void tb_test_icm_mmio_trim_reclaims_occupied_daisy_chain_slack(struct kunit *test)
+{
+	/*
+	 * Exact appmana-011 2026-12-13T09:34:44 topology:
+	 *   05:00.0 ThunderBay upstream: [0xd0100000, 0xd41fffff] (65 MiB)
+	 *     06:02.0 ThunderBay xHCI:   [0xd0100000, 0xd01fffff] (1 MiB)
+	 *     06:04.0 ThunderBay Port 2: [0xd0200000, 0xd41fffff] (64 MiB)
+	 *       09:00.0 ACASIS upstream: [0xd0400000, 0xd40fffff] (61 MiB)
+	 *         0a:01.0 ACASIS down:   [0xd0400000, 0xd24fffff] (33 MiB)
+	 *           0b:00.0 AQC113 BARs: [0xd0400000, 0xd08a0fff] (< 5 MiB)
+	 *         0a:04.0 ACASIS empty:  [0xd3f00000, 0xd40fffff] (2 MiB in tail)
+	 *     06:01.0 ThunderBay SATA:   arrives late needing 1 MiB.
+	 */
+	struct resource bus05 = DEFINE_RES_MEM(0xd0100000, 65 * SZ_1M);
+	struct resource xhci_win = DEFINE_RES_MEM(0xd0100000, SZ_1M);
+	struct resource port2_win = DEFINE_RES_MEM(0xd0200000, 64 * SZ_1M);
+	struct resource acasis_up = DEFINE_RES_MEM(0xd0400000, 61 * SZ_1M);
+	struct resource acasis_dn = DEFINE_RES_MEM(0xd0400000, 33 * SZ_1M);
+	struct resource acasis_empty = DEFINE_RES_MEM(0xd3f00000, 2 * SZ_1M);
+	struct resource aqc_bar4 = DEFINE_RES_MEM(0xd0400000, 4 * SZ_1M);
+	struct resource aqc_bar0 = DEFINE_RES_MEM(0xd0800000, SZ_512K);
+	struct resource aqc_rom = DEFINE_RES_MEM(0xd0880000, SZ_128K);
+	struct resource aqc_bar2 = DEFINE_RES_MEM(0xd08a0000, SZ_4K);
+	struct resource asm1164_win = { .flags = IORESOURCE_MEM };
+	resource_size_t target_end = 0;
+
+	KUNIT_ASSERT_EQ(test, request_resource(&bus05, &xhci_win), 0);
+	KUNIT_ASSERT_EQ(test, request_resource(&bus05, &port2_win), 0);
+	KUNIT_ASSERT_EQ(test, request_resource(&port2_win, &acasis_up), 0);
+	KUNIT_ASSERT_EQ(test, request_resource(&acasis_up, &acasis_dn), 0);
+	KUNIT_ASSERT_EQ(test, request_resource(&acasis_up, &acasis_empty), 0);
+	KUNIT_ASSERT_EQ(test, request_resource(&acasis_dn, &aqc_bar4), 0);
+	KUNIT_ASSERT_EQ(test, request_resource(&acasis_dn, &aqc_bar0), 0);
+	KUNIT_ASSERT_EQ(test, request_resource(&acasis_dn, &aqc_rom), 0);
+	KUNIT_ASSERT_EQ(test, request_resource(&acasis_dn, &aqc_bar2), 0);
+
+	/* Before trim, late ASM1164 1 MiB bridge window cannot fit in bus05. */
+	KUNIT_ASSERT_NE(test,
+			allocate_resource(&bus05, &asm1164_win, SZ_1M,
+					  bus05.start, bus05.end, SZ_1M,
+					  NULL, NULL),
+			0);
+
+	KUNIT_ASSERT_TRUE(test,
+			  tb_icm_plan_mmio_tail_trim(port2_win.start,
+						     port2_win.end,
+						     aqc_bar2.end, true,
+						     4 * SZ_1M, &target_end));
+	KUNIT_EXPECT_EQ(test, target_end, (resource_size_t)0xd3dfffff);
+
+	KUNIT_ASSERT_EQ(test,
+			tb_icm_trim_resource_tree_tail(&port2_win, target_end),
+			0);
+	KUNIT_EXPECT_EQ(test, port2_win.end, (resource_size_t)0xd3dfffff);
+	KUNIT_EXPECT_EQ(test, acasis_up.end, (resource_size_t)0xd3dfffff);
+	KUNIT_EXPECT_EQ(test, acasis_dn.end, (resource_size_t)0xd24fffff);
+	KUNIT_EXPECT_NULL(test, acasis_empty.parent);
+	KUNIT_EXPECT_PTR_EQ(test, aqc_bar4.parent, &acasis_dn);
+	KUNIT_EXPECT_PTR_EQ(test, aqc_bar2.parent, &acasis_dn);
+
+	/* ASM1164 now claims 1 MiB cleanly from the reclaimed tail of bus05. */
+	KUNIT_ASSERT_EQ(test,
+			allocate_resource(&bus05, &asm1164_win, SZ_1M,
+					  bus05.start, bus05.end, SZ_1M,
+					  NULL, NULL),
+			0);
+	KUNIT_EXPECT_GE(test, asm1164_win.start, (resource_size_t)0xd3e00000);
+	KUNIT_EXPECT_LE(test, asm1164_win.end, (resource_size_t)0xd41fffff);
+}
+
+static void tb_test_icm_mmio_trim_refuses_when_endpoints_fill_window(struct kunit *test)
+{
+	resource_size_t target_end = 0;
+
+	/* Endpoint BARs reach 0xd4080000 inside [0xd0200000, 0xd41fffff]: only 1 MiB left. */
+	KUNIT_EXPECT_FALSE(test,
+			   tb_icm_plan_mmio_tail_trim(0xd0200000, 0xd41fffff,
+						      0xd4080000, true,
+						      2 * SZ_1M, &target_end));
+	/* Empty occupied bridge keeps at least 1 MiB for itself if trimmed. */
+	KUNIT_EXPECT_TRUE(test,
+			  tb_icm_plan_mmio_tail_trim(0xd0200000, 0xd05fffff,
+						     0, false,
+						     2 * SZ_1M, &target_end));
+	KUNIT_EXPECT_EQ(test, target_end, (resource_size_t)0xd03fffff);
+}
+
+static void tb_test_icm_mmio_register_encoding_matches_pci_bridge_spec(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test,
+			tb_icm_encode_bridge_mmio_window(0xd0200000, 0xd3dfffff, true),
+			0xd3d0d020U);
+	KUNIT_EXPECT_EQ(test,
+			tb_icm_encode_bridge_mmio_window(0xd0200000, 0xd3dfffff, false),
+			0x0000fff0U);
+}
+
 static struct kunit_case tb_test_cases[] = {
 	KUNIT_CASE(tb_test_ring_descriptor_is_one_complete_word),
 	KUNIT_CASE(tb_test_ring_stop_flushes_before_descriptor_reuse),
@@ -8576,6 +8674,9 @@ static struct kunit_case tb_test_cases[] = {
 	KUNIT_CASE(tb_test_ctl_teardown_timeout_opens_request_circuit),
 	KUNIT_CASE(tb_test_ctl_liveness_appmana_019_sequence),
 	KUNIT_CASE(tb_test_icm_phy_reset_covers_single_lane_links),
+	KUNIT_CASE(tb_test_icm_mmio_trim_reclaims_occupied_daisy_chain_slack),
+	KUNIT_CASE(tb_test_icm_mmio_trim_refuses_when_endpoints_fill_window),
+	KUNIT_CASE(tb_test_icm_mmio_register_encoding_matches_pci_bridge_spec),
 	{ }
 };
 
