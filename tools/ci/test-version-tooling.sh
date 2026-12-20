@@ -2,6 +2,9 @@
 # Behavioral tests for Thunderbolt version-bump tooling, lockstep linter, and git hooks.
 
 set -euo pipefail
+# Fixture tests exercise synthetic versions (3.34 -> 3.35) and set GITHUB_REF
+# explicitly where needed; clear any ambient tag GITHUB_REF from CI runners.
+unset GITHUB_REF
 
 REPO_ROOT="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 CHECK_SCRIPT="$REPO_ROOT/tools/ci/check-version-sync.sh"
