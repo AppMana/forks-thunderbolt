@@ -6443,13 +6443,19 @@ static void tb_test_cm_connector_replug_recovers_primary_stuck_dock(struct kunit
 	KUNIT_EXPECT_EQ(test, h.port[0].lane_edges, CM_RETRAIN_MAX_ATTEMPTS);
 	KUNIT_EXPECT_EQ(test, h.port[0].connector_edges, 1);
 
-	/* Electrically dead primary: bounded micro-retrains + bounded replugs. */
+	/*
+	 * Electrically dead / PD-wedged primary: bounded micro-retrains +
+	 * bounded replugs ONCE per physical attach episode. Must NOT re-arm
+	 * every CM_REPLUG_IDLE_RESET_PASSES (10 min) while still unenumerated
+	 * (live 2026-12-19 appmana-001 0:1 repeated 1/2..2/2 every 10 min
+	 * overnight until physical unplug).
+	 */
 	memset(&h, 0, sizeof(h));
 	h.resident_icm = true;
 	cm_arm_hotplug(&h);
 
 	cm_dock_attach_primary_stuck_full_train(&h, 0, /*dead=*/true);
-	cm_run_reconcile(&h, CM_REPLUG_IDLE_RESET_PASSES - 50);
+	cm_run_reconcile(&h, CM_REPLUG_IDLE_RESET_PASSES * 3);
 
 	KUNIT_EXPECT_FALSE(test, h.port[0].xdomain);
 	KUNIT_EXPECT_FALSE(test, h.icm_wedged);
@@ -6457,6 +6463,34 @@ static void tb_test_cm_connector_replug_recovers_primary_stuck_dock(struct kunit
 	KUNIT_EXPECT_EQ(test, h.port[0].replug_phase, CM_REPLUG_IDLE);
 	KUNIT_EXPECT_EQ(test, h.port[0].lane_edges, CM_RETRAIN_MAX_ATTEMPTS);
 	KUNIT_EXPECT_EQ(test, h.port[0].connector_edges, CM_REPLUG_MAX_ATTEMPTS);
+}
+
+/*
+ * When a latched device attaches on port 1 and enumerates via the resident
+ * ICM's domain-wide connect hint, an empty sibling port 0 (UNPLUGGED) must
+ * not consume that fulfilled hint to fire a stray plug-directed lane retrain
+ * (live 2026-12-20 13:06:49 appmana-001: 0:3 enumerated at 13:06:45, then
+ * empty 0:1 fired "plug-directed lane retrain 1/3 (lane state 7)" 4s later).
+ */
+static void tb_test_cm_fulfilled_icm_hint_does_not_bounce_empty_sibling(struct kunit *test)
+{
+	struct cm_host h;
+
+	memset(&h, 0, sizeof(h));
+	h.resident_icm = true;
+	cm_arm_hotplug(&h);
+
+	/* Both ports start settled UNPLUGGED; port 1 attaches latched while
+	 * port 0 experiences a slightly later unplug/settle edge. */
+	cm_run_reconcile(&h, CM_RETRAIN_QUIET_PASSES + 1);
+	cm_enclosure_attach_latched(&h, 1);
+	cm_run_reconcile(&h, 3);
+	h.port[0].stable = 0;
+	cm_run_reconcile(&h, CM_RETRAIN_QUIET_PASSES + 10);
+
+	KUNIT_EXPECT_TRUE(test, h.port[1].xdomain);
+	KUNIT_EXPECT_FALSE(test, h.icm_wedged);
+	KUNIT_EXPECT_EQ(test, h.port[0].lane_edges, 0);
 }
 
 /*
@@ -8814,6 +8848,7 @@ static struct kunit_case tb_test_cases[] = {
 	KUNIT_CASE(tb_test_cm_connector_replug_recovers_primary_stuck_dock),
 	KUNIT_CASE(tb_test_cm_skewed_lane1_up_recovers_latched_primary),
 	KUNIT_CASE(tb_test_cm_plug_retrain_idle_unplug_resets_budget),
+	KUNIT_CASE(tb_test_cm_fulfilled_icm_hint_does_not_bounce_empty_sibling),
 	KUNIT_CASE(tb_test_xdomain_loop_routes_runtime_config),
 	{ }
 };

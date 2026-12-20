@@ -413,6 +413,7 @@ struct cm_host {
 	 * instead of blind.
 	 */
 	int hint_age;
+	bool hint_consumed;
 };
 
 /* Initial scan of one port: enumerate it only if the link is already up. */
@@ -490,6 +491,7 @@ static inline void cm_icm_notices_edge(struct cm_host *h, int p)
 		return;
 	h->port[p].icm_busy = CM_ICM_BUSY_PASSES;
 	h->hint_age = 1;
+	h->hint_consumed = false;
 }
 
 static inline void cm_link_up_lost(struct cm_host *h, int p)
@@ -770,7 +772,8 @@ static inline void cm_plug_retrain(struct cm_host *h, int p, int sample)
 	if (port->since_attempt < CM_RETRAIN_QUIET_PASSES)
 		return;
 	if (sample == CM_SAMPLE_UNPLUGGED && !lane1_active) {
-		if (h->hint_age <= CM_RETRAIN_QUIET_PASSES ||
+		if (h->hint_consumed ||
+		    h->hint_age <= CM_RETRAIN_QUIET_PASSES ||
 		    h->hint_age > CM_RETRAIN_HINT_MAX_PASSES)
 			return;
 		if (port->since_attempt < h->hint_age)
@@ -881,7 +884,8 @@ static inline void cm_connector_replug_start(struct cm_host *h, int p,
 	if (port->replug_since_attempt < CM_RETRAIN_QUIET_PASSES)
 		return;
 	if (port->replug_attempts >= CM_REPLUG_MAX_ATTEMPTS) {
-		if (port->replug_since_attempt < CM_REPLUG_IDLE_RESET_PASSES)
+		if (!port->xdomain ||
+		    port->replug_since_attempt < CM_REPLUG_IDLE_RESET_PASSES)
 			return;
 		port->replug_attempts = 0;
 	}
@@ -1043,6 +1047,7 @@ static inline void cm_reconcile(struct cm_host *h)
 				continue;
 			}
 			port->xdomain = true;	/* synthesized plug */
+			h->hint_consumed = true;
 			port->attempts = 0;	/* episode over: it trained */
 			if (!port->lane1_sample)
 				port->replug_attempts = 0;

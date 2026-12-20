@@ -155,6 +155,9 @@ MODULE_PARM_DESC(reconcile_probe_ms,
  *	      connect-request signal a latched-off port ever produces.
  *	      Consumed (aged) by tb_port_plug_retrain().
  * @icm_hint_at: jiffies @icm_hint was last set.
+ * @icm_hint_consumed: A root port enumerated after @icm_hint was armed,
+ *		       fulfilling the domain-wide connect notification so
+ *		       empty sibling ports do not bounce on it.
  * @last_retrain_at: jiffies of the last plug-directed retrain edge on any
  *		     port; ICM notifications inside the self-attribution
  *		     window after it do not arm @icm_hint.
@@ -167,6 +170,7 @@ struct tb_cm {
 	struct delayed_work remove_work;
 	struct delayed_work reconcile_work;
 	bool icm_hint;
+	bool icm_hint_consumed;
 	unsigned long icm_hint_at;
 	unsigned long last_retrain_at;
 	struct tb_bandwidth_group groups[MAX_GROUPS];
@@ -2873,6 +2877,9 @@ static void tb_handle_hotplug(struct work_struct *work)
 		if (tb_port_is_null(port)) {
 			tb_port_dbg(port, "hotplug: scanning\n");
 			tb_scan_port(port);
+			if (sw == tb->root_switch &&
+			    (port->remote || port->xdomain))
+				tcm->icm_hint_consumed = true;
 			if (!port->remote)
 				tb_port_dbg(port, "hotplug: no switch found\n");
 		} else if (tb_port_is_dpout(port) || tb_port_is_dpin(port)) {
@@ -3034,7 +3041,7 @@ static void tb_port_plug_retrain(struct tb *tb, struct tb_port *port, int state)
 		 * already CONNECTING/UP on an unenumerated connector,
 		 * hardware is provably attached with a skewed train.
 		 */
-		if (!tcm->icm_hint)
+		if (!tcm->icm_hint || tcm->icm_hint_consumed)
 			return;
 		if (time_before(jiffies, tcm->icm_hint_at + quiet))
 			return;
@@ -3102,7 +3109,8 @@ static void tb_port_connector_replug_start(struct tb *tb, struct tb_port *port,
 			msecs_to_jiffies(TB_PLUG_RETRAIN_QUIET_MS)))
 		return;
 	if (port->replug_attempts >= TB_CONNECTOR_REPLUG_MAX_ATTEMPTS) {
-		if (time_before(jiffies, port->replug_last_attempt +
+		if (!(port->remote || port->xdomain) ||
+		    time_before(jiffies, port->replug_last_attempt +
 				msecs_to_jiffies(TB_CONNECTOR_REPLUG_IDLE_RESET_MS)))
 			return;
 		port->replug_attempts = 0;
@@ -3914,6 +3922,7 @@ static void tb_handle_event(struct tb *tb, enum tb_cfg_pkg_type type,
 					 msecs_to_jiffies(TB_PLUG_RETRAIN_SELF_MS)) ||
 			    !tcm->last_retrain_at) {
 				tcm->icm_hint = true;
+				tcm->icm_hint_consumed = false;
 				tcm->icm_hint_at = jiffies;
 			}
 			tb_dbg(tb,
