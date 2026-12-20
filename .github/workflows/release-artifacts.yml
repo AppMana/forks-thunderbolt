@@ -24,7 +24,7 @@ jobs:
   # not just the run's conclusion.
   build:
     name: build deb
-    if: ${{ github.actor == 'doctorpangloss' }}
+    if: ${{ contains(fromJSON('["doctorpangloss", "appmana-accounts"]'), github.actor) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -113,7 +113,7 @@ jobs:
   # only ever exercise the newer line.
   verify:
     name: verify dkms build (noble HWE ${{ matrix.line }})
-    if: ${{ github.actor == 'doctorpangloss' }}
+    if: ${{ contains(fromJSON('["doctorpangloss", "appmana-accounts"]'), github.actor) }}
     needs: build
     runs-on: ubuntu-latest
     strategy:
@@ -167,7 +167,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    if: ${{ github.actor == 'doctorpangloss' && startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || inputs.publish) }}
+    if: ${{ contains(fromJSON('["doctorpangloss", "appmana-accounts"]'), github.actor) && startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || inputs.publish) }}
     needs: [build, verify]
     runs-on: ubuntu-latest
     permissions:
