@@ -4,9 +4,9 @@
 
 - **Remote:** `https://github.com/AppMana/forks-thunderbolt.git`
 - **Active fleet branch (Ubuntu 24.04 HWE 6.17 & 7.0 kernels):** `pub/tbfix-v7.0`
-  (locally checked out at `~/Documents/forks-tb-v70`; root repo at `~/Documents/forks-thunderbolt`).
+  (canonical local checkout at `~/Documents/forks-thunderbolt`).
 - **Packages built from this tree (lockstep-versioned):**
-  - `thunderbolt-tbfix-dkms` (`dkms/dkms.conf`): patched `thunderbolt.ko`, `thunderbolt_net.ko`, and `rdma_rxe.ko`.
+  - `thunderbolt-tbfix-dkms` (`dkms/dkms.conf`): patched `thunderbolt.ko`, `thunderbolt_net.ko`, `rdma_rxe.ko`, and `/usr/bin/tb-loopback` (configurable same-host loopback rig toggle; off by default).
   - `thunderbolt-frame-dkms` (`dkms/frame/dkms.conf`): `thunderbolt_frame.ko` + `thunderbolt_frame_rxe.ko` (`Depends: thunderbolt-tbfix-dkms (= <version>)`).
   - `usb4-rdma-provider` (`drivers/thunderbolt_frame/packaging/version`): `libtbrxe` userspace verbs provider + udev rail helpers.
   - `thunderbolt-frame-tools`: `tbv-hang-repro` diagnostic harness.
@@ -25,9 +25,10 @@ Enable local git hooks once per clone/worktree so commits verify lockstep versio
    cd ~/Documents/linux-kunit-v7.0.12
    ./tools/testing/kunit/kunit.py run --build_dir=.kunit-tbv --arch=x86_64 'thunderbolt*'
    ```
-2. **Version-tooling & DKMS header compile gate (Ubuntu HWE `6.17` & `7.0`):**
+2. **Version-tooling, loopback tooling, & DKMS header compile gate (Ubuntu HWE `6.17` & `7.0`):**
    ```bash
    ./tools/ci/test-version-tooling.sh
+   ./tools/ci/test-tb-loopback.sh
    ./tools/ci/check-version-sync.sh
    ```
 

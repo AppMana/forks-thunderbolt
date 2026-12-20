@@ -33,6 +33,7 @@ jobs:
         run: |
           bash tools/ci/check-version-sync.sh
           bash tools/ci/test-version-tooling.sh
+          bash tools/ci/test-tb-loopback.sh
 
       - name: Test reproduction harness supervision
         run: drivers/thunderbolt_frame/tools/tests/tbv-hang-repro-smoke.sh

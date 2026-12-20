@@ -1040,6 +1040,9 @@ int tb_domain_init(void);
 void tb_domain_exit(void);
 int tb_xdomain_init(void);
 void tb_xdomain_exit(void);
+bool tb_xdomain_loop_sibling(u64 route, u64 *sibling);
+int tb_xdomain_set_loop_routes(const char *val);
+void tb_xdomain_get_loop_routes(char *buf, size_t size);
 void tb_xdomain_quarantine_prepare_reset(struct tb *tb);
 void tb_xdomain_quarantine_finalize_reset(struct tb *tb,
 					  enum tb_domain_reset_state reset_state);

@@ -251,6 +251,7 @@ static inline bool coreset_run(struct coreset_link *L, int rounds)
  */
 #define CM_ICM_BUSY_PASSES	4
 #define CM_RETRAIN_QUIET_PASSES	5
+#define CM_RETRAIN_IDLE_RESET_PASSES 15	/* TB_PLUG_RETRAIN_IDLE_RESET_MS */
 #define CM_RETRAIN_HINT_MAX_PASSES 30	/* TB_PLUG_RETRAIN_HINT_MAX_MS */
 #define CM_RETRAIN_MAX_ATTEMPTS	3
 
@@ -306,6 +307,15 @@ struct cm_port {
 	 * enumerated cleanly at 08:26 the same morning).
 	 */
 	bool half_trained;
+	/*
+	 * Primary lane requires a full-connector simultaneous train (both
+	 * lanes held disabled for CM_REPLUG_HOLD_PASSES, then enabled
+	 * together) to wake: sub-ms single-pulse lane edges bounce off.
+	 * Live 2026-12-15 appmana-001 Connector A (Razer TB4 Dock, Goshen
+	 * Ridge): primary lane 0:1 parked at CONNECTING(1) while secondary
+	 * lane 0:2 trained to UP(2); 3/3 plug-directed micro-retrains failed.
+	 */
+	bool full_train_only;
 	/* Attached hardware that can never train (electrically dead). */
 	bool dead;
 	/*
@@ -554,6 +564,50 @@ static inline void cm_enclosure_attach_bonding_stuck_full_train(struct cm_host *
 }
 
 /*
+ * Live 2026-12-15 appmana-001 Connector A (0:1/0:2, Razer TB4 Dock):
+ * secondary lane trains to UP, primary lane parks at CONNECTING and only
+ * recovers on a full-connector simultaneous hold/re-enable.
+ */
+static inline void cm_dock_attach_primary_stuck_full_train(struct cm_host *h,
+							   int p, bool dead)
+{
+	h->port[p].half_trained = true;
+	h->port[p].full_train_only = true;
+	h->port[p].lane1_sample = CM_SAMPLE_UP;
+	h->port[p].dead = dead;
+	cm_icm_notices_edge(h, p);
+}
+
+/*
+ * Skewed dual-lane attach: primary lane detection stays latched off
+ * (samples UNPLUGGED) with no fresh ICM hint, while the secondary lane
+ * trained to UP -- proving hardware presence on the connector.
+ */
+static inline void cm_dock_attach_primary_latched_lane1_up(struct cm_host *h,
+							   int p,
+							   bool full_train_only)
+{
+	h->port[p].latched_off = true;
+	h->port[p].full_train_only = full_train_only;
+	h->port[p].lane1_sample = CM_SAMPLE_UP;
+}
+
+/* Physical cable removal after a failed or live attach. */
+static inline void cm_enclosure_detach(struct cm_host *h, int p)
+{
+	h->port[p].link_up = false;
+	h->port[p].latched_off = false;
+	h->port[p].half_trained = false;
+	h->port[p].full_train_only = false;
+	h->port[p].dead = false;
+	h->port[p].lane1_sample = 0;
+	h->port[p].lane1_dead = false;
+	h->port[p].lane1_full_train_only = false;
+	h->port[p].bonded = false;
+	cm_icm_notices_edge(h, p);
+}
+
+/*
  * What tb_reconcile_work() actually observes: one lane-state register read.
  * A dead peer reads UNPLUGGED -- but so does a live link whose state was
  * perturbed by a coexisting master or a CLx transition (state_perturbed),
@@ -628,10 +682,12 @@ static inline void cm_hw_lane_edge(struct cm_host *h, int p)
 	}
 	port->detection_rearmed = true;
 	if (port->latched_off) {
-		port->latched_off = false;
-		if (!port->dead)
-			port->link_up = true;
-	} else if (port->half_trained && !port->dead) {
+		if (!port->full_train_only) {
+			port->latched_off = false;
+			if (!port->dead)
+				port->link_up = true;
+		}
+	} else if (port->half_trained && !port->dead && !port->full_train_only) {
 		port->half_trained = false;
 		port->link_up = true;
 	}
@@ -691,9 +747,21 @@ static inline void cm_kick_detection(struct cm_host *h, int p)
  *     sampling UNPLUGGED is bounced ONLY on the resident ICM's own aged
  *     connect notification (one attempt per notification).
  */
+static inline void cm_connector_replug_start(struct cm_host *h, int p,
+					     bool present);
+
 static inline void cm_plug_retrain(struct cm_host *h, int p, int sample)
 {
 	struct cm_port *port = &h->port[p];
+	bool lane1_active = !port->lanes_held &&
+			    (port->lane1_sample == CM_SAMPLE_CONNECTING ||
+			     port->lane1_sample == CM_SAMPLE_UP);
+
+	if (sample == CM_SAMPLE_UNPLUGGED && !lane1_active &&
+	    port->stable >= CM_RETRAIN_IDLE_RESET_PASSES) {
+		port->attempts = 0;
+		port->replug_attempts = 0;
+	}
 
 	if (port->stable < CM_RETRAIN_QUIET_PASSES)
 		return;
@@ -701,15 +769,21 @@ static inline void cm_plug_retrain(struct cm_host *h, int p, int sample)
 		return;
 	if (port->since_attempt < CM_RETRAIN_QUIET_PASSES)
 		return;
-	if (sample == CM_SAMPLE_UNPLUGGED) {
+	if (sample == CM_SAMPLE_UNPLUGGED && !lane1_active) {
 		if (h->hint_age <= CM_RETRAIN_QUIET_PASSES ||
 		    h->hint_age > CM_RETRAIN_HINT_MAX_PASSES)
 			return;
 		if (port->since_attempt < h->hint_age)
 			return;		/* one attempt per notification */
-	}
-	if (port->attempts >= CM_RETRAIN_MAX_ATTEMPTS)
+	} else if (h->hint_age > 0 && h->hint_age <= CM_RETRAIN_QUIET_PASSES) {
 		return;
+	}
+	if (port->attempts >= CM_RETRAIN_MAX_ATTEMPTS) {
+		cm_connector_replug_start(h, p,
+					  sample == CM_SAMPLE_CONNECTING ||
+					  lane1_active);
+		return;
+	}
 	port->attempts++;
 	port->since_attempt = 0;
 	cm_hw_lane_edge(h, p);
@@ -795,11 +869,12 @@ static inline void cm_hw_connector_edge(struct cm_host *h, int p, int held)
  * re-arms only after a long idle window, so permanently-degraded hardware
  * gets a bounded, slow-rate retry instead of a teardown loop.
  */
-static inline void cm_connector_replug_start(struct cm_host *h, int p)
+static inline void cm_connector_replug_start(struct cm_host *h, int p,
+					     bool present)
 {
 	struct cm_port *port = &h->port[p];
 
-	if (port->lane1_sample != CM_SAMPLE_CONNECTING)
+	if (!present)
 		return;
 	if (port->replug_phase != CM_REPLUG_IDLE)
 		return;
@@ -812,7 +887,7 @@ static inline void cm_connector_replug_start(struct cm_host *h, int p)
 	}
 	port->replug_attempts++;
 	port->replug_since_attempt = 0;
-	/* tb.c queues the synthesized unplug here (tb_queue_hotplug). */
+	/* tb.c queues the synthesized unplug here when remote/xdomain exists. */
 	port->replug_phase = CM_REPLUG_TEARDOWN;
 }
 
@@ -856,6 +931,8 @@ static inline void cm_connector_replug_step(struct cm_host *h, int p)
 			break;
 		port->lanes_held = false;
 		cm_hw_connector_edge(h, p, port->replug_held);
+		port->replug_since_attempt = 0;
+		port->since_attempt = 0;
 		port->replug_phase = CM_REPLUG_IDLE;
 		break;
 	}
@@ -896,7 +973,9 @@ static inline void cm_lane1_recover(struct cm_host *h, int p)
 	if (h->hint_age > 0 && h->hint_age <= CM_RETRAIN_QUIET_PASSES)
 		return;
 	if (port->lane1_attempts >= CM_RETRAIN_MAX_ATTEMPTS) {
-		cm_connector_replug_start(h, p);
+		cm_connector_replug_start(h, p,
+					  port->lane1_sample ==
+						  CM_SAMPLE_CONNECTING);
 		return;
 	}
 	port->lane1_attempts++;
@@ -965,6 +1044,8 @@ static inline void cm_reconcile(struct cm_host *h)
 			}
 			port->xdomain = true;	/* synthesized plug */
 			port->attempts = 0;	/* episode over: it trained */
+			if (!port->lane1_sample)
+				port->replug_attempts = 0;
 			/*
 			 * tb_scan_port(): lane bonding is attempted at
 			 * enumeration; with the secondary lane up it

@@ -2971,10 +2971,15 @@ static void tb_port_kick_detection(struct tb_port *port)
  * loop. Kept in lockstep with cm_plug_retrain() in
  * tests/negotiation_model.h.
  */
-static void tb_port_plug_retrain(struct tb_port *port, int state)
+static void tb_port_connector_replug_start(struct tb *tb, struct tb_port *port,
+					   bool present);
+
+static void tb_port_plug_retrain(struct tb *tb, struct tb_port *port, int state)
 {
-	struct tb_cm *tcm = tb_priv(port->sw->tb);
+	struct tb_cm *tcm = tb_priv(tb);
+	struct tb_port *lane1 = port->dual_link_port;
 	unsigned long quiet = msecs_to_jiffies(TB_PLUG_RETRAIN_QUIET_MS);
+	bool lane1_active = false;
 
 	if (!plug_retrain)
 		return;
@@ -2982,20 +2987,52 @@ static void tb_port_plug_retrain(struct tb_port *port, int state)
 		return;
 	if (state != TB_PORT_CONNECTING && state != TB_PORT_UNPLUGGED)
 		return;
+
+	if (lane1) {
+		int lane1_state = tb_port_state(lane1);
+
+		if (lane1_state < 0)
+			return;
+		if (lane1_state != lane1->retrain_last_state) {
+			lane1->retrain_last_state = lane1_state;
+			lane1->retrain_state_since = jiffies;
+		}
+		lane1_active = lane1_state == TB_PORT_CONNECTING ||
+			       lane1_state == TB_PORT_UP ||
+			       (lane1_state >= TB_PORT_TX_CL0S &&
+				lane1_state <= TB_PORT_CL2);
+	}
+
+	/*
+	 * Reset exhausted budgets once the connector has genuinely sat
+	 * unplugged for TB_PLUG_RETRAIN_IDLE_RESET_MS, before any icm_hint
+	 * early return can skip the reset and dead-latch future plugs.
+	 */
+	if (state == TB_PORT_UNPLUGGED && !lane1_active &&
+	    time_after(jiffies, port->retrain_state_since +
+		       msecs_to_jiffies(TB_PLUG_RETRAIN_IDLE_RESET_MS))) {
+		port->retrain_attempts = 0;
+		port->replug_attempts = 0;
+	}
+
 	if (time_before(jiffies, port->retrain_state_since + quiet))
+		return;
+	if (lane1_active &&
+	    time_before(jiffies, lane1->retrain_state_since + quiet))
 		return;
 	if (time_before(jiffies, port->retrain_teardown + quiet))
 		return;
 	if (time_before(jiffies, port->retrain_last_attempt + quiet))
 		return;
 
-	if (state == TB_PORT_UNPLUGGED) {
+	if (state == TB_PORT_UNPLUGGED && !lane1_active) {
 		/*
-		 * Plug-directed only: an UNPLUGGED lane is indistinguishable
-		 * from an empty port, so it is bounced only on the resident
-		 * ICM's aged connect notification, once per notification.
-		 * Chain hosts get the blind start-time kick and native hot
-		 * events instead.
+		 * Plug-directed only: an UNPLUGGED connector (both lanes
+		 * unplugged) is indistinguishable from an empty port, so it
+		 * is bounced only on the resident ICM's aged connect
+		 * notification, once per notification. When lane 1 is
+		 * already CONNECTING/UP on an unenumerated connector,
+		 * hardware is provably attached with a skewed train.
 		 */
 		if (!tcm->icm_hint)
 			return;
@@ -3006,15 +3043,17 @@ static void tb_port_plug_retrain(struct tb_port *port, int state)
 			return;
 		if (time_after_eq(port->retrain_last_attempt, tcm->icm_hint_at))
 			return;
+	} else if (tcm->icm_hint &&
+		   time_before(jiffies, tcm->icm_hint_at + quiet)) {
+		/* A fresh firmware notification: the ICM may be mid-transition. */
+		return;
 	}
 
 	if (port->retrain_attempts >= TB_PLUG_RETRAIN_MAX_ATTEMPTS) {
-		if (state == TB_PORT_UNPLUGGED &&
-		    time_after(jiffies, port->retrain_state_since +
-			       msecs_to_jiffies(TB_PLUG_RETRAIN_IDLE_RESET_MS)))
-			port->retrain_attempts = 0;
-		else
-			return;
+		tb_port_connector_replug_start(tb, port,
+					       state == TB_PORT_CONNECTING ||
+					       lane1_active);
+		return;
 	}
 
 	port->retrain_attempts++;
@@ -3035,32 +3074,27 @@ static void tb_port_plug_retrain(struct tb_port *port, int state)
 /*
  * tb_port_connector_replug_start() - begin a full-connector software replug
  * @tb: Domain
- * @port: Primary lane adapter whose secondary is stuck at CONNECTING
- * @lane1_state: The secondary lane state the caller just sampled
+ * @port: Primary lane adapter of the stuck connector
+ * @present: Hardware presence is proven on the stuck lane(s)
  *
- * Escalation for the exhausted single-lane budget: the live 2026-08-23
- * appmana-001 evidence shows a peer (ASM246x) that arms its secondary
- * -lane receiver only during the connector handshake, so no number of
- * single-lane edges can wake it, while a full-connector electrical train
- * -- the replug's essential ingredient -- can be issued from software:
- * tear the topology down, disable BOTH lanes together, hold, enable
- * together, and re-enumerate through the normal synthesized-plug path,
- * where bonding-at-enumeration finds both lanes up.
+ * Escalation for an exhausted single-pulse retrain budget on either a
+ * half-trained secondary lane (degraded x1 link) or a stuck primary lane
+ * (live 2026-12-15 appmana-001 Razer TB4 Dock: primary lane 0:1 stuck at
+ * CONNECTING while secondary lane 0:2 trained to UP). Sub-ms pulses do
+ * not cause the peer router to drop link and restart its connector
+ * handshake; holding both lanes disabled for TB_CONNECTOR_REPLUG_HOLD_MS
+ * and re-enabling them together does.
  *
- * Keys ONLY on a secondary parked at CONNECTING (hardware provably
- * present on lane 1); an absent or UNPLUGGED secondary (single-lane
- * cable) is never touched. The caller has already enforced stability,
- * cooldown, spacing and hint-age discipline; here the episodes are
- * budgeted and the budget re-arms only after a long idle window. Kept in
- * lockstep with cm_connector_replug_start() in
- * tests/negotiation_model.h.
+ * Keys ONLY on proven hardware presence (@present); an empty port or a
+ * working single-lane cable is never touched. Kept in lockstep with
+ * cm_connector_replug_start() in tests/negotiation_model.h.
  */
 static void tb_port_connector_replug_start(struct tb *tb, struct tb_port *port,
-					   int lane1_state)
+					   bool present)
 {
 	struct tb_cm *tcm = tb_priv(tb);
 
-	if (lane1_state != TB_PORT_CONNECTING)
+	if (!present)
 		return;
 	if (port->replug_phase != TB_REPLUG_IDLE)
 		return;
@@ -3078,11 +3112,20 @@ static void tb_port_connector_replug_start(struct tb *tb, struct tb_port *port,
 	port->replug_last_attempt = jiffies;
 	tcm->last_retrain_at = jiffies;
 	port->replug_phase = TB_REPLUG_TEARDOWN;
-	port->reconcile_synth = TB_RECONCILE_UNPLUG;
-	tb_port_warn(port,
-		     "connector replug %u/%u: secondary lane needs a full-connector train; tearing down\n",
-		     port->replug_attempts, TB_CONNECTOR_REPLUG_MAX_ATTEMPTS);
-	tb_queue_hotplug(tb, tb_route(port->sw), port->port, true);
+	if (port->remote || port->xdomain) {
+		port->reconcile_synth = TB_RECONCILE_UNPLUG;
+		tb_port_warn(port,
+			     "connector replug %u/%u: secondary lane needs a full-connector train; tearing down\n",
+			     port->replug_attempts,
+			     TB_CONNECTOR_REPLUG_MAX_ATTEMPTS);
+		tb_queue_hotplug(tb, tb_route(port->sw), port->port, true);
+	} else {
+		port->reconcile_synth = TB_RECONCILE_NONE;
+		tb_port_warn(port,
+			     "connector replug %u/%u: primary lane stuck; issuing full-connector train\n",
+			     port->replug_attempts,
+			     TB_CONNECTOR_REPLUG_MAX_ATTEMPTS);
+	}
 }
 
 /*
@@ -3108,11 +3151,6 @@ static void tb_port_connector_replug_step(struct tb *tb, struct tb_port *port)
 	struct tb_port *lane1 = port->dual_link_port;
 	struct tb_cm *tcm = tb_priv(tb);
 
-	if (!lane1) {
-		port->replug_phase = TB_REPLUG_IDLE;
-		return;
-	}
-
 	switch (port->replug_phase) {
 	case TB_REPLUG_TEARDOWN:
 		if (port->remote || port->xdomain) {
@@ -3130,7 +3168,8 @@ static void tb_port_connector_replug_step(struct tb *tb, struct tb_port *port)
 			port->replug_phase = TB_REPLUG_IDLE;
 			return;
 		}
-		tb_port_disable(lane1);
+		if (lane1)
+			tb_port_disable(lane1);
 		port->replug_hold_since = jiffies;
 		tcm->last_retrain_at = jiffies;
 		port->replug_phase = TB_REPLUG_HELD;
@@ -3146,10 +3185,13 @@ static void tb_port_connector_replug_step(struct tb *tb, struct tb_port *port)
 			return;
 		tb_port_warn(port, "connector replug: re-enabling both lanes\n");
 		tb_port_enable(port);
-		tb_port_enable(lane1);
+		if (lane1) {
+			tb_port_enable(lane1);
+			lane1->retrain_last_attempt = jiffies;
+		}
 		tcm->last_retrain_at = jiffies;
 		port->replug_last_attempt = jiffies;
-		lane1->retrain_last_attempt = jiffies;
+		port->retrain_last_attempt = jiffies;
 		port->retrain_state_since = jiffies;
 		port->replug_phase = TB_REPLUG_IDLE;
 		return;
@@ -3223,7 +3265,8 @@ static void tb_port_lane1_recover(struct tb *tb, struct tb_port *port)
 	    time_before(jiffies, tcm->icm_hint_at + quiet))
 		return;
 	if (lane1->retrain_attempts >= TB_PLUG_RETRAIN_MAX_ATTEMPTS) {
-		tb_port_connector_replug_start(tb, port, state);
+		tb_port_connector_replug_start(tb, port,
+					       state == TB_PORT_CONNECTING);
 		return;
 	}
 
@@ -3413,6 +3456,8 @@ static void tb_reconcile_work(struct work_struct *work)
 				tb_port_kick_detection(port);
 		} else if (!port->xdomain && !port->remote && present) {
 			port->retrain_attempts = 0;	/* episode over */
+			if (!port->dual_link_port)
+				port->replug_attempts = 0;
 			if (port->reconcile_synth == TB_RECONCILE_PLUG) {
 				/*
 				 * The synthesized plug's scan failed (a
@@ -3436,7 +3481,7 @@ static void tb_reconcile_work(struct work_struct *work)
 			   (state == TB_PORT_CONNECTING ||
 			    state == TB_PORT_UNPLUGGED)) {
 			port->reconcile_synth = TB_RECONCILE_NONE;
-			tb_port_plug_retrain(port, state);
+			tb_port_plug_retrain(tb, port, state);
 		} else if (port->remote && present) {
 			port->reconcile_synth = TB_RECONCILE_NONE;
 			tb_port_lane1_recover(tb, port);

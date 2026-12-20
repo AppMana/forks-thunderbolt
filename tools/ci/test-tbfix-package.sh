@@ -19,5 +19,6 @@ grep -Fqx 'BUILD_EXCLUSIVE_KERNEL="^(6[.]17[.]|7[.]0[.])"' "$dkms_conf"
 grep -Fq 'case "$kernelver" in' "$postinst"
 grep -Fq '6.17.*|7.0.*) ;;' "$postinst"
 grep -Fq 'skipping unsupported kernel $kernelver' "$postinst"
+[[ -x "$work_dir/root/usr/bin/tb-loopback" ]]
 
 printf 'tbfix package kernel compatibility policy: OK (version %s)\n' "$version"

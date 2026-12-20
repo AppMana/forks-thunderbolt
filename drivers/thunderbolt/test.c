@@ -6419,6 +6419,140 @@ static void tb_test_cm_connector_replug_leaves_single_lane_cable(struct kunit *t
 }
 
 /*
+ * Live 2026-12-15 appmana-001 Connector A (0:1/0:2, Razer TB4 Dock):
+ * secondary lane 0:2 trains to UP while primary lane 0:1 parks at
+ * CONNECTING, and the dock only wakes lane 0 on a full-connector 12 s
+ * hold/re-enable. Once the 3 plug-directed micro-retrains exhaust, the
+ * reconcile must escalate to a bounded full-connector software replug
+ * and enumerate bonded x2 without wedging the resident ICM.
+ */
+static void tb_test_cm_connector_replug_recovers_primary_stuck_dock(struct kunit *test)
+{
+	struct cm_host h;
+
+	memset(&h, 0, sizeof(h));
+	h.resident_icm = true;
+	cm_arm_hotplug(&h);
+
+	cm_dock_attach_primary_stuck_full_train(&h, 0, /*dead=*/false);
+	cm_run_reconcile(&h, 100);
+
+	KUNIT_EXPECT_TRUE(test, h.port[0].xdomain);
+	KUNIT_EXPECT_TRUE(test, h.port[0].bonded);
+	KUNIT_EXPECT_FALSE(test, h.icm_wedged);
+	KUNIT_EXPECT_EQ(test, h.port[0].lane_edges, CM_RETRAIN_MAX_ATTEMPTS);
+	KUNIT_EXPECT_EQ(test, h.port[0].connector_edges, 1);
+
+	/* Electrically dead primary: bounded micro-retrains + bounded replugs. */
+	memset(&h, 0, sizeof(h));
+	h.resident_icm = true;
+	cm_arm_hotplug(&h);
+
+	cm_dock_attach_primary_stuck_full_train(&h, 0, /*dead=*/true);
+	cm_run_reconcile(&h, CM_REPLUG_IDLE_RESET_PASSES - 50);
+
+	KUNIT_EXPECT_FALSE(test, h.port[0].xdomain);
+	KUNIT_EXPECT_FALSE(test, h.icm_wedged);
+	KUNIT_EXPECT_FALSE(test, h.port[0].lanes_held);
+	KUNIT_EXPECT_EQ(test, h.port[0].replug_phase, CM_REPLUG_IDLE);
+	KUNIT_EXPECT_EQ(test, h.port[0].lane_edges, CM_RETRAIN_MAX_ATTEMPTS);
+	KUNIT_EXPECT_EQ(test, h.port[0].connector_edges, CM_REPLUG_MAX_ATTEMPTS);
+}
+
+/*
+ * Skewed dual-lane train where primary lane 0 latches at UNPLUGGED (no
+ * ICM notification) while secondary lane 1 trained to UP: secondary lane
+ * presence proves a peer is attached on the connector and drives bounded
+ * recovery to bonded x2.
+ */
+static void tb_test_cm_skewed_lane1_up_recovers_latched_primary(struct kunit *test)
+{
+	struct cm_host h;
+
+	memset(&h, 0, sizeof(h));
+	h.resident_icm = true;
+	cm_arm_hotplug(&h);
+
+	cm_dock_attach_primary_latched_lane1_up(&h, 0, /*full_train_only=*/true);
+	cm_run_reconcile(&h, 100);
+
+	KUNIT_EXPECT_TRUE(test, h.port[0].xdomain);
+	KUNIT_EXPECT_TRUE(test, h.port[0].bonded);
+	KUNIT_EXPECT_FALSE(test, h.icm_wedged);
+	KUNIT_EXPECT_EQ(test, h.port[0].connector_edges, 1);
+}
+
+/*
+ * Unplugging an exhausted stuck device and leaving the connector idle for
+ * TB_PLUG_RETRAIN_IDLE_RESET_MS (without any fresh ICM hint) must reset
+ * the retrain budget so the next plug is not permanently dead-latched.
+ */
+static void tb_test_cm_plug_retrain_idle_unplug_resets_budget(struct kunit *test)
+{
+	struct cm_host h;
+
+	memset(&h, 0, sizeof(h));
+	h.resident_icm = true;
+	cm_arm_hotplug(&h);
+
+	cm_enclosure_attach_marginal(&h, 0, /*dead=*/true);
+	cm_run_reconcile(&h, 40);
+	KUNIT_ASSERT_EQ(test, h.port[0].attempts, CM_RETRAIN_MAX_ATTEMPTS);
+
+	/* Physical detach; let the unplug notification age out naturally and
+	 * leave the connector idle UNPLUGGED past the reset threshold. */
+	cm_enclosure_detach(&h, 0);
+	cm_run_reconcile(&h,
+			 CM_RETRAIN_HINT_MAX_PASSES +
+			 CM_RETRAIN_IDLE_RESET_PASSES);
+	KUNIT_EXPECT_FALSE(test, h.icm_wedged);
+	KUNIT_EXPECT_EQ(test, h.port[0].attempts, 0);
+
+	/* Next healthy marginal attach must get a fresh retrain budget. */
+	cm_enclosure_attach_marginal(&h, 0, /*dead=*/false);
+	cm_run_reconcile(&h, 15);
+	KUNIT_EXPECT_TRUE(test, h.port[0].xdomain);
+	KUNIT_EXPECT_FALSE(test, h.icm_wedged);
+}
+
+/*
+ * Runtime-configurable intra-domain loop_routes parameter: supports
+ * enabling/disabling route pairs via sysfs without rebooting or keeping
+ * permanent /etc/modprobe.d overrides, and rejects malformed specs.
+ */
+static void tb_test_xdomain_loop_routes_runtime_config(struct kunit *test)
+{
+	char saved[64];
+	u64 sib = 0;
+
+	tb_xdomain_get_loop_routes(saved, sizeof(saved));
+
+	KUNIT_ASSERT_EQ(test, tb_xdomain_set_loop_routes(""), 0);
+	KUNIT_EXPECT_FALSE(test, tb_xdomain_loop_sibling(1, &sib));
+
+	KUNIT_ASSERT_EQ(test, tb_xdomain_set_loop_routes("1,3\n"), 0);
+	KUNIT_EXPECT_TRUE(test, tb_xdomain_loop_sibling(1, &sib));
+	KUNIT_EXPECT_EQ(test, sib, 3ULL);
+	KUNIT_EXPECT_TRUE(test, tb_xdomain_loop_sibling(3, &sib));
+	KUNIT_EXPECT_EQ(test, sib, 1ULL);
+	KUNIT_EXPECT_FALSE(test, tb_xdomain_loop_sibling(5, &sib));
+
+	/* Invalid specifications must fail with -EINVAL and preserve state. */
+	KUNIT_EXPECT_EQ(test, tb_xdomain_set_loop_routes("1"), -EINVAL);
+	KUNIT_EXPECT_EQ(test, tb_xdomain_set_loop_routes("0,3"), -EINVAL);
+	KUNIT_EXPECT_EQ(test, tb_xdomain_set_loop_routes("1,1"), -EINVAL);
+	KUNIT_EXPECT_EQ(test, tb_xdomain_set_loop_routes("1,zz"), -EINVAL);
+	KUNIT_EXPECT_TRUE(test, tb_xdomain_loop_sibling(1, &sib));
+	KUNIT_EXPECT_EQ(test, sib, 3ULL);
+
+	/* Explicit "off" or empty string clears loop_routes live. */
+	KUNIT_ASSERT_EQ(test, tb_xdomain_set_loop_routes("off\n"), 0);
+	KUNIT_EXPECT_FALSE(test, tb_xdomain_loop_sibling(1, &sib));
+
+	tb_xdomain_set_loop_routes(saved);
+}
+
+/*
  * Reproduces the 2026-07-09 appmana-008 port-1 loop: an XDomain whose cached
  * remote UUID is corrupt (66518780-00e3-212c-ffff-ffffffffffff, an all-ones
  * tail from a half-trained-link read) fails every property read -- the healthy
@@ -8677,6 +8811,10 @@ static struct kunit_case tb_test_cases[] = {
 	KUNIT_CASE(tb_test_icm_mmio_trim_reclaims_occupied_daisy_chain_slack),
 	KUNIT_CASE(tb_test_icm_mmio_trim_refuses_when_endpoints_fill_window),
 	KUNIT_CASE(tb_test_icm_mmio_register_encoding_matches_pci_bridge_spec),
+	KUNIT_CASE(tb_test_cm_connector_replug_recovers_primary_stuck_dock),
+	KUNIT_CASE(tb_test_cm_skewed_lane1_up_recovers_latched_primary),
+	KUNIT_CASE(tb_test_cm_plug_retrain_idle_unplug_resets_budget),
+	KUNIT_CASE(tb_test_xdomain_loop_routes_runtime_config),
 	{ }
 };
 

@@ -127,6 +127,8 @@ build_deb() {
 	# the local admin).
 	install -D -m 0755 "$repo_root/packaging/initramfs-tools/thunderbolt-tbfix" \
 		"$stage/usr/share/initramfs-tools/hooks/thunderbolt-tbfix"
+	install -D -m 0755 "$repo_root/scripts/tb-loopback.sh" \
+		"$stage/usr/bin/tb-loopback"
 
 	substitute "$repo_root/packaging/debian/control" "$stage/DEBIAN/control"
 	substitute "$repo_root/packaging/debian/postinst" "$stage/DEBIAN/postinst"

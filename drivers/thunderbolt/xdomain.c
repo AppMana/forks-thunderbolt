@@ -247,25 +247,149 @@ static u32 xdomain_property_block_gen;
  * (TB_CFG_PKG_ICM_RESP, packet-trace proven), and the firmware cannot be
  * stopped at runtime (see icm_stop()). A loop needs no wire for discovery
  * anyway: the "peer" is this kernel, so the UUID and property exchange are
- * answered from local state. The operator declares the looped route pair
- * (e.g. thunderbolt.loop_routes=1,3); consecutive entries pair up.
+ * answered from local state.
+ *
+ * Runtime-configurable (0644) via /sys/module/thunderbolt/parameters/loop_routes
+ * (or tb-loopback on/off) so hosts keep loop_routes empty by default instead
+ * of carrying permanent /etc/modprobe.d overrides.
  */
+static DEFINE_SPINLOCK(xdomain_loop_routes_lock);
 static char xdomain_loop_routes[64];
-module_param_string(loop_routes, xdomain_loop_routes,
-		    sizeof(xdomain_loop_routes), 0444);
+
+static int tb_xdomain_parse_loop_routes(const char *val, char *out,
+					size_t out_size)
+{
+	char buf[sizeof(xdomain_loop_routes)];
+	unsigned int n = 0;
+	u64 pair[2];
+	char *s, *p;
+	size_t len;
+
+	if (!val) {
+		out[0] = '\0';
+		return 0;
+	}
+
+	while (*val == ' ' || *val == '\t' || *val == '\n' || *val == '\r')
+		val++;
+
+	len = strlen(val);
+	while (len > 0 &&
+	       (val[len - 1] == ' ' || val[len - 1] == '\t' ||
+		val[len - 1] == '\n' || val[len - 1] == '\r'))
+		len--;
+
+	if (len >= sizeof(buf) || len >= out_size)
+		return -EINVAL;
+
+	memcpy(buf, val, len);
+	buf[len] = '\0';
+
+	if (!buf[0] || !strcmp(buf, "off") || !strcmp(buf, "none")) {
+		out[0] = '\0';
+		return 0;
+	}
+
+	p = buf;
+	while (*p) {
+		char *end;
+		u64 route;
+
+		for (s = p; *s && *s != ','; s++) {
+			if (!isxdigit(*s))
+				return -EINVAL;
+		}
+		if (s == p)
+			return -EINVAL;
+
+		route = simple_strtoull(p, &end, 16);
+		if (end != s || route == 0)
+			return -EINVAL;
+
+		pair[n & 1] = route;
+		if ((n & 1) && pair[0] == pair[1])
+			return -EINVAL;
+
+		n++;
+		if (*s == ',') {
+			if (!s[1])
+				return -EINVAL;
+			p = s + 1;
+		} else {
+			p = s;
+		}
+	}
+
+	if (n < 2 || (n & 1))
+		return -EINVAL;
+
+	strscpy(out, buf, out_size);
+	return 0;
+}
+
+int tb_xdomain_set_loop_routes(const char *val)
+{
+	char parsed[sizeof(xdomain_loop_routes)];
+	unsigned long flags;
+	int ret;
+
+	ret = tb_xdomain_parse_loop_routes(val, parsed, sizeof(parsed));
+	if (ret)
+		return ret;
+
+	spin_lock_irqsave(&xdomain_loop_routes_lock, flags);
+	strscpy(xdomain_loop_routes, parsed, sizeof(xdomain_loop_routes));
+	spin_unlock_irqrestore(&xdomain_loop_routes_lock, flags);
+	return 0;
+}
+
+void tb_xdomain_get_loop_routes(char *buf, size_t size)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&xdomain_loop_routes_lock, flags);
+	strscpy(buf, xdomain_loop_routes, size);
+	spin_unlock_irqrestore(&xdomain_loop_routes_lock, flags);
+}
+
+static int xdomain_loop_routes_param_set(const char *val,
+					 const struct kernel_param *kp)
+{
+	return tb_xdomain_set_loop_routes(val);
+}
+
+static int xdomain_loop_routes_param_get(char *buffer,
+					 const struct kernel_param *kp)
+{
+	char snap[sizeof(xdomain_loop_routes)];
+
+	tb_xdomain_get_loop_routes(snap, sizeof(snap));
+	return sysfs_emit(buffer, "%s\n", snap);
+}
+
+static const struct kernel_param_ops xdomain_loop_routes_ops = {
+	.set = xdomain_loop_routes_param_set,
+	.get = xdomain_loop_routes_param_get,
+};
+
+module_param_cb(loop_routes, &xdomain_loop_routes_ops, NULL, 0644);
 MODULE_PARM_DESC(loop_routes,
-		 "Comma-separated hex route pairs cabled in an intra-domain loop (e.g. 1,3)");
+		 "Comma-separated hex route pairs cabled in an intra-domain loop (e.g. 1,3; empty or 'off' disables)");
 
 /*
  * Parses the operator list on each call: discovery-path only, and the
  * routes must be readable while xdomain init ordering stays untouched.
  * Returns true and fills @sibling when @route is a declared loop end.
  */
-static bool tb_xdomain_loop_sibling(u64 route, u64 *sibling)
+bool tb_xdomain_loop_sibling(u64 route, u64 *sibling)
 {
-	u64 pair[2];
+	char snap[sizeof(xdomain_loop_routes)];
 	unsigned int n = 0;
-	const char *p = xdomain_loop_routes;
+	u64 pair[2];
+	const char *p;
+
+	tb_xdomain_get_loop_routes(snap, sizeof(snap));
+	p = snap;
 
 	while (*p) {
 		char *end;
